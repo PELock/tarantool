@@ -442,13 +442,7 @@ gc_advance(const struct vclock *vclock)
 			continue;
 		}
 		assert(!consumer->is_inactive);
-		consumer->is_inactive = true;
-		gc_tree_remove(&gc.active_consumers, consumer);
-
-		say_crit("deactivated WAL consumer %s at %s",
-			 gc_consumer_name(consumer),
-			 vclock_to_string(&consumer->vclock));
-
+		gc_consumer_deactivate(consumer);
 		consumer = next;
 	}
 	gc_schedule_cleanup();
@@ -685,7 +679,7 @@ gc_consumer_by_uuid(const struct tt_uuid *uuid)
 static struct gc_consumer *
 gc_consumer_register_impl(const struct vclock *vclock,
 			  enum gc_consumer_type type,
-			  const struct tt_uuid *uuid)
+			  const struct tt_uuid *uuid, bool is_inactive)
 {
 	assert(gc_consumer_by_uuid(uuid) == NULL);
 	struct gc_consumer *consumer = xmalloc(sizeof(*consumer));
@@ -693,9 +687,11 @@ gc_consumer_register_impl(const struct vclock *vclock,
 
 	consumer->type = type;
 	consumer->uuid = *uuid;
+	consumer->is_inactive = is_inactive;
 
 	vclock_copy(&consumer->vclock, vclock);
-	gc_tree_insert(&gc.active_consumers, consumer);
+	if (!is_inactive)
+		gc_tree_insert(&gc.active_consumers, consumer);
 	rlist_add_entry(&gc.consumers, consumer, in_consumers);
 	consumer->is_orphan = true;
 	return consumer;
@@ -709,15 +705,16 @@ gc_consumer_register(const struct vclock *vclock, enum gc_consumer_type type,
 	if (consumer != NULL) {
 		assert(consumer->is_orphan);
 		consumer->is_orphan = false;
-		if (!consumer->is_inactive) {
+		if (!consumer->is_inactive)
 			gc_tree_remove(&gc.active_consumers, consumer);
-			vclock_copy(&consumer->vclock, vclock);
-			gc_tree_insert(&gc.active_consumers, consumer);
-			gc_schedule_cleanup();
-		}
+		vclock_copy(&consumer->vclock, vclock);
+		consumer->is_inactive = false;
+		gc_tree_insert(&gc.active_consumers, consumer);
+		gc_schedule_cleanup();
 		return consumer;
 	}
-	consumer = gc_consumer_register_impl(vclock, type, uuid);
+	consumer = gc_consumer_register_impl(vclock, type, uuid,
+					     /*is_inactive=*/false);
 	consumer->is_orphan = false;
 	return consumer;
 }
@@ -741,6 +738,22 @@ gc_consumer_unregister(struct gc_consumer *consumer)
 	consumer->is_orphan = true;
 	if (!consumer->is_persistent)
 		gc_consumer_unregister_impl(consumer);
+}
+
+void
+gc_consumer_deactivate(struct gc_consumer *consumer)
+{
+	if (consumer->is_inactive)
+		return;
+	consumer->is_inactive = true;
+	gc_tree_remove(&gc.active_consumers, consumer);
+	say_crit("deactivated WAL consumer %s at %s",
+		 gc_consumer_name(consumer),
+		 vclock_to_string(&consumer->vclock));
+	consumer->is_synced = false;
+	gc.need_sync = true;
+	fiber_wakeup(gc.sync_fiber);
+	gc_schedule_cleanup();
 }
 
 void
@@ -783,6 +796,20 @@ static const char * const gc_consumer_type_strs[] = {
 	[GC_CONSUMER_REPLICA] = "replica",
 };
 
+/** Encode the opts map of a persistent GC consumer. */
+static char *
+gc_consumer_encode_opts(char *buf, const struct gc_consumer *consumer)
+{
+	buf = mp_encode_map(buf, consumer->is_inactive ? 2 : 1);
+	buf = mp_encode_str0(buf, "type");
+	buf = mp_encode_str0(buf, gc_consumer_type_strs[consumer->type]);
+	if (consumer->is_inactive) {
+		buf = mp_encode_str0(buf, "is_inactive");
+		buf = mp_encode_bool(buf, true);
+	}
+	return buf;
+}
+
 const char *
 gc_consumer_name(struct gc_consumer *consumer)
 {
@@ -807,10 +834,7 @@ gc_consumer_persist_impl(struct gc_consumer *consumer)
 	tuple_end = mp_encode_array(tuple_end, 3);
 	tuple_end = mp_encode_str0(tuple_end, tt_uuid_str(&consumer->uuid));
 	tuple_end = mp_encode_vclock_ignore0(tuple_end, &consumer->vclock);
-	tuple_end = mp_encode_map(tuple_end, 1);
-	tuple_end = mp_encode_str0(tuple_end, "type");
-	tuple_end = mp_encode_str0(tuple_end,
-				   gc_consumer_type_strs[consumer->type]);
+	tuple_end = gc_consumer_encode_opts(tuple_end, consumer);
 	assert((unsigned long)(tuple_end - tuple_buf) < sizeof(tuple_buf));
 
 	return box_replace(BOX_GC_CONSUMERS_ID, tuple_buf, tuple_end, NULL);
@@ -846,6 +870,15 @@ gc_consumer_persist(struct gc_consumer *consumer)
 	 * on schema upgrade.
 	 */
 	consumer->is_persistent = true;
+	/*
+	 * The state could have changed during the transaction commit, while
+	 * the consumer was not persistent yet: the sync fiber skips such
+	 * consumers and might clear need_sync without seeing this one.
+	 */
+	if (gc_schema_supports_persistent_consumers() && !consumer->is_synced) {
+		gc.need_sync = true;
+		fiber_wakeup(gc.sync_fiber);
+	}
 	return 0;
 }
 
@@ -918,13 +951,17 @@ gc_consumer_sync_impl(struct gc_consumer *consumer)
 	key_end = mp_encode_str0(key_end, tt_uuid_str(&consumer->uuid));
 	assert((unsigned long)(key_end - key_buf) < sizeof(key_buf));
 
-	char ops_buf[VCLOCK_STR_LEN_MAX + 30];
+	char ops_buf[VCLOCK_STR_LEN_MAX + 64];
 	char *ops_end = ops_buf;
-	ops_end = mp_encode_array(ops_end, 1);
+	ops_end = mp_encode_array(ops_end, 2);
 	ops_end = mp_encode_array(ops_end, 3);
 	ops_end = mp_encode_str0(ops_end, "=");
-	ops_end = mp_encode_uint(ops_end, 1);
+	ops_end = mp_encode_uint(ops_end, BOX_GC_CONSUMERS_FIELD_VCLOCK);
 	ops_end = mp_encode_vclock_ignore0(ops_end, &consumer->vclock);
+	ops_end = mp_encode_array(ops_end, 3);
+	ops_end = mp_encode_str0(ops_end, "=");
+	ops_end = mp_encode_uint(ops_end, BOX_GC_CONSUMERS_FIELD_OPTS);
+	ops_end = gc_consumer_encode_opts(ops_end, consumer);
 	assert((unsigned long)(ops_end - ops_buf) < sizeof(ops_buf));
 
 	return box_update(BOX_GC_CONSUMERS_ID, 0, key_buf, key_end, ops_buf,
@@ -992,11 +1029,14 @@ struct gc_consumer_def {
 	struct vclock vclock;
 	/** Description of object owning this consumer. */
 	enum gc_consumer_type type;
+	/** Whether the consumer was deactivated. */
+	bool is_inactive;
 };
 
 /** Mapping from tuple.opts to fields of gc_consumer_def. */
 const struct opt_def gc_consumer_def_opts_reg[] = {
 	OPT_DEF_ENUM("type", gc_consumer_type, struct gc_consumer_def, type, NULL),
+	OPT_DEF("is_inactive", OPT_BOOL, struct gc_consumer_def, is_inactive),
 	OPT_END,
 };
 
@@ -1066,7 +1106,7 @@ gc_load_consumers(void)
 			continue;
 		}
 		struct gc_consumer *consumer = gc_consumer_register_impl(
-			&def.vclock, def.type, &def.uuid);
+			&def.vclock, def.type, &def.uuid, def.is_inactive);
 		consumer->is_persistent = true;
 		/* Unref WAL GC delay for each replica having a consumer. */
 		gc_delay_unref();

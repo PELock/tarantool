@@ -584,6 +584,19 @@ relay_final_join_f(va_list ap)
 	return 0;
 }
 
+/**
+ * Deactivate the WAL consumer of a replica if the relay failed because a WAL
+ * the replica needs is unavailable. The consumer stays registered and is
+ * reactivated when the replica reconnects.
+ */
+static void
+relay_deactivate_gc_consumer_if_xlog_gap(struct replica *replica)
+{
+	struct error *e = diag_last_error(diag_get());
+	if (type_cast(XlogGapError, e) != NULL)
+		gc_consumer_deactivate(replica->gc);
+}
+
 void
 relay_final_join(struct replica *replica, struct iostream *io, uint64_t sync,
 		 const struct vclock *start_vclock,
@@ -614,8 +627,10 @@ relay_final_join(struct replica *replica, struct iostream *io, uint64_t sync,
 	int rc = cord_costart(&cord, "final_join", relay_final_join_f, relay);
 	if (rc == 0)
 		rc = cord_cojoin(&cord);
-	if (rc != 0)
+	if (rc != 0) {
+		relay_deactivate_gc_consumer_if_xlog_gap(replica);
 		diag_raise();
+	}
 
 	ERROR_INJECT(ERRINJ_RELAY_FINAL_JOIN,
 		     tnt_raise(ClientError, ER_INJECTION, "relay final join"));
@@ -1197,8 +1212,10 @@ relay_subscribe(struct replica *replica, struct iostream *io, uint64_t sync,
 	int rc = cord_costart(&cord, "subscribe", relay_subscribe_f, relay);
 	if (rc == 0)
 		rc = cord_cojoin(&cord);
-	if (rc != 0)
+	if (rc != 0) {
+		relay_deactivate_gc_consumer_if_xlog_gap(replica);
 		diag_raise();
+	}
 }
 
 static void

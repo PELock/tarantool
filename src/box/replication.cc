@@ -427,13 +427,15 @@ replication_anon_gc_init(void)
 			continue;
 		}
 		/*
-		 * Create an anonymous replica object and register its
-		 * consumer so that it won't be lost.
+		 * Create an anonymous replica object and adopt the consumer so
+		 * that it won't be lost. Don't reactivate the consumer: it may
+		 * have been deactivated before the restart, and the replica has
+		 * not reconnected yet.
 		 */
 		replica = replicaset_add_anon(&consumer->uuid);
-		replica->gc = gc_consumer_register(&consumer->vclock,
-						   GC_CONSUMER_REPLICA,
-						   &consumer->uuid);
+		assert(consumer->is_orphan);
+		consumer->is_orphan = false;
+		replica->gc = consumer;
 	}
 
 	/* Start the garbage collecting fiber. */
